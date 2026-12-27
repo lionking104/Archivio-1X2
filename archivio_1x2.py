@@ -5,14 +5,14 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="Archivio Quote 1X2 → Over",
+    page_title="Archivio Quote → Esito Over",
     page_icon="📊",
     layout="wide",
 )
 
 BASE_URL = "https://v3.football.api-sports.io"
 BET365_ID = 8
-DB_FILE = "archivio_1x2.csv"
+DB_FILE = "archivio_quote.csv"
 
 
 def api_get(endpoint: str, api_key: str, params: dict) -> dict:
@@ -27,12 +27,7 @@ def api_get(endpoint: str, api_key: str, params: dict) -> dict:
 
 
 def load_db() -> pd.DataFrame:
-  if os.path.exists(DB_FILE):
-    try:
-      return pd.read_csv(DB_FILE)
-    except Exception:
-      pass
-  return pd.DataFrame(columns=[
+  cols = [
       "date",
       "fixture_id",
       "paese",
@@ -46,31 +41,46 @@ def load_db() -> pd.DataFrame:
       "q1",
       "qx",
       "q2",
-  ])
+      "qo25",
+      "qgg",
+  ]
+  if os.path.exists(DB_FILE):
+    try:
+      df = pd.read_csv(DB_FILE)
+      for c in cols:
+        if c not in df.columns:
+          df[c] = None
+      return df[cols]
+    except Exception:
+      pass
+  return pd.DataFrame(columns=cols)
 
 
 def save_db(df: pd.DataFrame):
   df.to_csv(DB_FILE, index=False)
 
 
-def parse_1x2(bookmakers: list):
+def parse_odds(bookmakers: list) -> dict:
+  out = {"q1": None, "qx": None, "q2": None, "qo25": None, "qgg": None}
   if not bookmakers:
-    return None, None, None
+    return out
   for bet in bookmakers[0].get("bets", []):
-    if bet.get("name") == "Match Winner":
-      vals = {
-          v["value"]: float(v["odd"])
-          for v in bet.get("values", [])
-          if v.get("odd")
-      }
-      q1, qx, q2 = vals.get("Home"), vals.get("Draw"), vals.get("Away")
-      if None not in (q1, qx, q2):
-        return q1, qx, q2
-  return None, None, None
+    b_name = bet.get("name", "")
+    vals = {
+        v["value"]: float(v["odd"]) for v in bet.get("values", []) if v.get("odd")
+    }
+    if b_name == "Match Winner":
+      out["q1"] = vals.get("Home")
+      out["qx"] = vals.get("Draw")
+      out["q2"] = vals.get("Away")
+    elif b_name == "Goals Over/Under":
+      out["qo25"] = vals.get("Over 2.5")
+    elif b_name == "Both Teams Score":
+      out["qgg"] = vals.get("Yes")
+  return out
 
 
-def fetch_day_finished_with_1x2(api_key: str, target_date: str) -> list:
-  # 1. Scarica le partite finite del giorno
+def fetch_day_finished_with_odds(api_key: str, target_date: str) -> list:
   fx_data = api_get("fixtures", api_key, {"date": target_date, "status": "FT"})
   fixtures = {}
   for item in fx_data.get("response", []):
@@ -97,7 +107,6 @@ def fetch_day_finished_with_1x2(api_key: str, target_date: str) -> list:
   if not fixtures:
     return []
 
-  # 2. Scarica tutte le quote Bet365 del giorno (paginato)
   first = api_get(
       "odds", api_key, {"date": target_date, "bookmaker": BET365_ID, "page": 1}
   )
@@ -116,22 +125,20 @@ def fetch_day_finished_with_1x2(api_key: str, target_date: str) -> list:
     fid = item["fixture"]["id"]
     if fid not in fixtures:
       continue
-    q1, qx, q2 = parse_1x2(item.get("bookmakers", []))
-    if q1 is None:
+    odds = parse_odds(item.get("bookmakers", []))
+    if odds["q1"] is None and odds["qo25"] is None and odds["qgg"] is None:
       continue
     row = dict(fixtures[fid])
-    row["q1"] = q1
-    row["qx"] = qx
-    row["q2"] = q2
+    row.update(odds)
     rows.append(row)
   return rows
 
 
 def main():
-  st.title("📊 Archivio Quote 1X2 → Esito Over")
+  st.title("📊 Archivio Quote (Over + Goal + Segno Fisso) → Esito Over")
   st.caption(
-      "Scarica automaticamente le partite finite (FT) con quote Bet365"
-      " nell'intervallo 1-X-2 scelto e calcola la frequenza di Over/Goal."
+      "Scarica le partite finite (FT) da API-Football con quote Bet365 e"
+      " verifica quante volte è uscito l'Over."
   )
 
   df = load_db()
@@ -167,13 +174,13 @@ def main():
       if not api_key:
         st.warning("Inserisci prima la chiave API-Football.")
       else:
-        existing_ids = set(df["fixture_id"].astype(int).tolist())
+        existing_ids = set(df["fixture_id"].dropna().astype(int).tolist())
         new_rows = []
         prog = st.progress(0)
         for i in range(1, int(giorni_indietro) + 1):
           d_str = str(date.today() - timedelta(days=i))
           with st.spinner(f"Scarico partite e quote del {d_str}..."):
-            day_rows = fetch_day_finished_with_1x2(api_key, d_str)
+            day_rows = fetch_day_finished_with_odds(api_key, d_str)
             for r in day_rows:
               if int(r["fixture_id"]) not in existing_ids:
                 new_rows.append(r)
@@ -184,8 +191,8 @@ def main():
           df = pd.concat([df, pd.DataFrame(new_rows)], ignore_index=True)
           save_db(df)
           st.success(
-              f"Aggiunte **{len(new_rows)}** nuove partite all'archivio!"
-              f" Totale: **{len(df)}**."
+              f"Aggiunte **{len(new_rows)}** nuove partite! Totale in archivio:"
+              f" **{len(df)}**."
           )
         else:
           st.info(
@@ -197,7 +204,7 @@ def main():
       b2.download_button(
           "💾 Scarica CSV",
           csv_bytes,
-          file_name="archivio_1x2.csv",
+          file_name="archivio_quote.csv",
           mime="text/csv",
           use_container_width=True,
       )
@@ -207,21 +214,22 @@ def main():
       st.rerun()
 
   st.divider()
-  st.subheader("2️⃣ Filtra per Quote 1 - X - 2")
+  st.subheader("2️⃣ Filtra per Quote: Over 2.5 + Goal + Segno Fisso")
 
   fc1, fc2, fc3 = st.columns(3)
   with fc1:
-    use_q1 = st.checkbox("Filtra quota 1", value=True)
-    q1_min = st.number_input("1 Min", value=2.00, step=0.05)
-    q1_max = st.number_input("1 Max", value=2.25, step=0.05)
+    use_o25 = st.checkbox("Filtra quota Over 2.5", value=True)
+    o25_min = st.number_input("Over 2.5 Min", value=1.70, step=0.05)
+    o25_max = st.number_input("Over 2.5 Max", value=1.90, step=0.05)
   with fc2:
-    use_qx = st.checkbox("Filtra quota X", value=True)
-    qx_min = st.number_input("X Min", value=3.10, step=0.05)
-    qx_max = st.number_input("X Max", value=3.40, step=0.05)
+    use_gg = st.checkbox("Filtra quota Goal (BTTS)", value=True)
+    gg_min = st.number_input("Goal Min", value=1.60, step=0.05)
+    gg_max = st.number_input("Goal Max", value=1.80, step=0.05)
   with fc3:
-    use_q2 = st.checkbox("Filtra quota 2", value=True)
-    q2_min = st.number_input("2 Min", value=3.10, step=0.05)
-    q2_max = st.number_input("2 Max", value=3.60, step=0.05)
+    use_segno = st.checkbox("Filtra segno fisso", value=True)
+    segno_scelto = st.selectbox("Scegli segno fisso", ["1", "X", "2"])
+    segno_min = st.number_input("Quota Segno Min", value=1.80, step=0.05)
+    segno_max = st.number_input("Quota Segno Max", value=2.20, step=0.05)
 
   if df.empty:
     st.info(
@@ -231,12 +239,26 @@ def main():
     return
 
   filtered = df.copy()
-  if use_q1:
-    filtered = filtered[(filtered["q1"] >= q1_min) & (filtered["q1"] <= q1_max)]
-  if use_qx:
-    filtered = filtered[(filtered["qx"] >= qx_min) & (filtered["qx"] <= qx_max)]
-  if use_q2:
-    filtered = filtered[(filtered["q2"] >= q2_min) & (filtered["q2"] <= q2_max)]
+  if use_o25:
+    filtered = filtered[
+        filtered["qo25"].notna()
+        & (filtered["qo25"] >= o25_min)
+        & (filtered["qo25"] <= o25_max)
+    ]
+  if use_gg:
+    filtered = filtered[
+        filtered["qgg"].notna()
+        & (filtered["qgg"] >= gg_min)
+        & (filtered["qgg"] <= gg_max)
+    ]
+  if use_segno:
+    col_map = {"1": "q1", "X": "qx", "2": "q2"}
+    c_seg = col_map[segno_scelto]
+    filtered = filtered[
+        filtered[c_seg].notna()
+        & (filtered[c_seg] >= segno_min)
+        & (filtered[c_seg] <= segno_max)
+    ]
 
   n = len(filtered)
   if n == 0:
@@ -263,13 +285,28 @@ def main():
   m5.metric("Goal (BTTS)", f"{gg/n*100:.1f}%", f"{gg}/{n}")
   m6.metric("Over 0.5 HT", f"{o05_ht/n*100:.1f}%", f"{o05_ht}/{n}")
 
-  view = filtered[
-      ["date", "paese", "lega", "home", "away", "q1", "qx", "q2", "ft_h", "ft_a"]
-  ].copy()
+  view = filtered[[
+      "date",
+      "paese",
+      "lega",
+      "home",
+      "away",
+      "q1",
+      "qx",
+      "q2",
+      "qo25",
+      "qgg",
+      "ft_h",
+      "ft_a",
+  ]].copy()
   view["Risultato"] = view["ft_h"].astype(str) + " - " + view["ft_a"].astype(str)
   view["Over 2.5"] = (view["ft_h"] + view["ft_a"] >= 3).map(
       {True: "✅", False: "❌"}
   )
+  view["Goal"] = ((view["ft_h"] > 0) & (view["ft_a"] > 0)).map(
+      {True: "✅", False: "❌"}
+  )
+  view = view.rename(columns={"qo25": "Q.O2.5", "qgg": "Q.Goal"})
   view = view.drop(columns=["ft_h", "ft_a"]).sort_values("date", ascending=False)
   st.dataframe(view, use_container_width=True, hide_index=True)
 
